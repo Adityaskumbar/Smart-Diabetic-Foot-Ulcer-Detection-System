@@ -1,0 +1,123 @@
+// Smart Diabetic Foot Ulcer Detection System (ESP32, Arduino IDE)
+// Student prototype, not a medical device. Thresholds are placeholders.
+#include <Wire.h>
+#include <BluetoothSerial.h>   // classic Bluetooth, original ESP32 only
+
+BluetoothSerial SerialBT;
+
+// Pins (ADC1 pins keep working when Wi-Fi is on)
+const int PRESSURE_PIN = 34;   // FSR in a voltage divider
+const int SWEAT_PIN    = 35;   // analog moisture / GSR sensor
+const int SDA_PIN      = 21;
+const int SCL_PIN      = 22;
+
+// I2C addresses
+const uint8_t MLX_ADDR = 0x5A; // MLX90614 temperature
+const uint8_t MPU_ADDR = 0x68; // MPU6050 motion
+
+// Thresholds: calibrate these with your own sensors
+const int   PRESSURE_LIMIT = 2500;  // ADC counts, 0-4095
+const int   SWEAT_LIMIT    = 2000;  // assumes a wetter skin gives a higher value
+const float TEMP_LIMIT_C   = 34.0;
+const float MOTION_LIMIT_G = 0.15;  // change from 1 g that counts as movement
+const unsigned long PRESSURE_TIME_MS = 10000;
+
+unsigned long pressureStart = 0;
+bool pressureHigh = false;
+
+// Send one line to both the Serial Monitor and the phone
+void sendLine(const char *text) {
+  Serial.println(text);
+  if (SerialBT.hasClient()) SerialBT.println(text);
+}
+
+// Average several samples to reduce ADC noise
+int readAverage(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 10; i++) {
+    sum += analogRead(pin);
+    delay(2);
+  }
+  return sum / 10;
+}
+
+bool readTemperature(float &celsius) {
+  Wire.beginTransmission(MLX_ADDR);
+  Wire.write(0x07);                       // object temperature register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MLX_ADDR, (uint8_t)3) != 3) return false;
+  uint16_t raw = Wire.read();             // low byte
+  raw |= (uint16_t)Wire.read() << 8;      // high byte
+  Wire.read();                            // error-check byte, not verified
+  if (raw & 0x8000) return false;         // sensor error flag
+  celsius = raw * 0.02 - 273.15;
+  return true;
+}
+
+bool wakeMotionSensor() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);                       // power management register
+  Wire.write(0);                          // leave sleep mode
+  return Wire.endTransmission() == 0;
+}
+
+bool readMotion(bool &moving) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);                       // first accelerometer register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPU_ADDR, (uint8_t)6) != 6) return false;
+  float total = 0;
+  for (int i = 0; i < 3; i++) {
+    int16_t value = Wire.read() << 8;
+    value |= Wire.read();
+    float g = value / 16384.0;            // default range is +/- 2 g
+    total += g * g;
+  }
+  moving = fabs(sqrt(total) - 1.0) > MOTION_LIMIT_G;
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  if (!SerialBT.begin("FootMonitor")) Serial.println("Bluetooth failed");
+  analogReadResolution(12);
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);                  // MLX90614 supports up to 100 kHz
+  if (!wakeMotionSensor()) Serial.println("MPU6050 not found");
+}
+
+void loop() {
+  int pressure = readAverage(PRESSURE_PIN);
+  int sweat = readAverage(SWEAT_PIN);
+  float temperature = 0;
+  bool moving = false;
+  bool tempOk = readTemperature(temperature);
+  bool motionOk = readMotion(moving);
+
+  // Flag pressure only if it stays high for a while
+  bool longPressure = false;
+  if (pressure > PRESSURE_LIMIT) {
+    if (!pressureHigh) {
+      pressureHigh = true;
+      pressureStart = millis();
+    }
+    longPressure = millis() - pressureStart >= PRESSURE_TIME_MS;
+  } else {
+    pressureHigh = false;
+  }
+
+  char tempText[10] = "error";
+  if (tempOk) snprintf(tempText, sizeof(tempText), "%.1f", temperature);
+  const char *motionText = !motionOk ? "error" : (moving ? "moving" : "still");
+
+  char line[100];
+  snprintf(line, sizeof(line), "Pressure: %d | Sweat: %d | Temp C: %s | Motion: %s",
+           pressure, sweat, tempText, motionText);
+  sendLine(line);
+
+  if (longPressure) sendLine("WARNING: pressure high for too long");
+  if (tempOk && temperature > TEMP_LIMIT_C) sendLine("WARNING: high foot temperature");
+  if (sweat > SWEAT_LIMIT) sendLine("WARNING: high moisture");
+
+  delay(1000);
+}
